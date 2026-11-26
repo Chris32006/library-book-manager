@@ -1,0 +1,733 @@
+const express = require('express');
+const mongoose = require('mongoose');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+const MONGODB_URI =
+  process.env.MONGODB_URI ||
+  'mongodb+srv://chris32006:chrisjohn32006@cluster0.wx5yi4z.mongodb.net/library_book_manager?retryWrites=true&w=majority';
+
+app.use(express.json());
+
+// -------------------- Constants & Date Helpers --------------------
+const CATEGORIES = ['Fiction', 'Science', 'History', 'Technology', 'Biography', 'Other'];
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const FINE_PER_DAY = 5;
+const LOAN_DAYS = 14;
+
+function parseDateOnly(value) {
+  if (!value) return null;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
+  }
+  if (typeof value === 'string') {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (!match) return null;
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+    return dt;
+  }
+  return null;
+}
+
+function getTodayUtc() {
+  const now = new Date();
+  return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+}
+
+function addDaysUtc(date, days) {
+  return new Date(date.getTime() + days * MS_PER_DAY);
+}
+
+function calculateFine(dueDate, returnDate) {
+  const due = parseDateOnly(dueDate);
+  const ret = parseDateOnly(returnDate);
+  if (!due || !ret) return 0;
+  const days = Math.floor((ret.getTime() - due.getTime()) / MS_PER_DAY);
+  return days > 0 ? days * FINE_PER_DAY : 0;
+}
+
+function isLoanOverdue(loan, todayUtc = getTodayUtc()) {
+  if (!loan || loan.status !== 'Issued') return false;
+  const due = parseDateOnly(loan.dueDate);
+  return due ? todayUtc.getTime() > due.getTime() : false;
+}
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const ok = (res, status, message, data = {}) =>
+  res.status(status).json({ success: true, message, data });
+const fail = (res, status, message, data = null) =>
+  res.status(status).json({ success: false, message, data });
+
+// -------------------- Mongoose Models --------------------
+const counterSchema = new mongoose.Schema({
+  _id: { type: String, required: true },
+  seq: { type: Number, default: 0 },
+});
+const Counter = mongoose.model('Counter', counterSchema);
+
+const bookSchema = new mongoose.Schema(
+  {
+    bookCode: { type: String, required: true, unique: true, uppercase: true, trim: true },
+    title: { type: String, required: true, trim: true },
+    author: { type: String, required: true, trim: true },
+    isbn: { type: String, required: true, unique: true, trim: true, match: /^(\d{10}|\d{13})$/ },
+    category: { type: String, required: true, enum: CATEGORIES },
+    totalCopies: { type: Number, required: true, min: 1, max: 20 },
+    availableCopies: { type: Number, required: true, min: 0, max: 20 },
+  },
+  { timestamps: true }
+);
+const Book = mongoose.model('Book', bookSchema);
+
+const loanSchema = new mongoose.Schema(
+  {
+    book: { type: mongoose.Schema.Types.ObjectId, ref: 'Book', required: true },
+    memberName: { type: String, required: true, trim: true },
+    memberId: { type: String, required: true, trim: true },
+    issueDate: { type: Date, required: true },
+    dueDate: { type: Date, required: true },
+    returnDate: { type: Date, default: null },
+    fineAmount: { type: Number, default: 0, min: 0 },
+    status: { type: String, enum: ['Issued', 'Returned'], default: 'Issued' },
+  },
+  { timestamps: true }
+);
+loanSchema.index(
+  { book: 1, memberId: 1 },
+  { unique: true, partialFilterExpression: { status: 'Issued' } }
+);
+const Loan = mongoose.model('Loan', loanSchema);
+
+// -------------------- API Routes --------------------
+app.get('/api/dashboard/stats', async (req, res, next) => {
+  try {
+    const todayUtc = getTodayUtc();
+    const [totalTitles, copiesAgg, issuedCopies, overdueLoans, fineAgg] = await Promise.all([
+      Book.countDocuments(),
+      Book.aggregate([{ $group: { _id: null, totalCopies: { $sum: '$totalCopies' } } }]),
+      Loan.countDocuments({ status: 'Issued' }),
+      Loan.countDocuments({ status: 'Issued', dueDate: { $lt: todayUtc } }),
+      Loan.aggregate([
+        { $match: { status: 'Returned' } },
+        { $group: { _id: null, totalFineCollected: { $sum: '$fineAmount' } } },
+      ]),
+    ]);
+
+    return ok(res, 200, 'Dashboard statistics fetched successfully', {
+      totalTitles,
+      totalCopies: copiesAgg[0]?.totalCopies || 0,
+      issuedCopies,
+      overdueLoans,
+      totalFineCollected: fineAgg[0]?.totalFineCollected || 0,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/books', async (req, res, next) => {
+  try {
+    const { title, author, isbn, category, totalCopies } = req.body;
+    if (!title?.trim()) return fail(res, 400, 'Book title is required');
+    if (!author?.trim()) return fail(res, 400, 'Author name is required');
+
+    const cleanIsbn = typeof isbn === 'string' ? isbn.trim() : '';
+    if (!/^(\d{10}|\d{13})$/.test(cleanIsbn)) {
+      return fail(res, 400, 'ISBN must contain exactly 10 or 13 digits');
+    }
+    if (!CATEGORIES.includes(category)) return fail(res, 400, 'Invalid category');
+
+    const copies = Number(totalCopies);
+    if (!Number.isInteger(copies) || copies < 1 || copies > 20) {
+      return fail(res, 400, 'Total copies must be a whole number between 1 and 20');
+    }
+
+    if (await Book.findOne({ isbn: cleanIsbn })) {
+      return fail(res, 409, 'A book with this ISBN already exists');
+    }
+
+    const prefix = `LB-${category.slice(0, 3).toUpperCase()}`;
+    const counter = await Counter.findByIdAndUpdate(
+      prefix,
+      { $inc: { seq: 1 } },
+      { new: true, upsert: true }
+    );
+    const bookCode = `${prefix}-${String(counter.seq).padStart(3, '0')}`;
+
+    const book = await Book.create({
+      bookCode,
+      title: title.trim(),
+      author: author.trim(),
+      isbn: cleanIsbn,
+      category,
+      totalCopies: copies,
+      availableCopies: copies,
+    });
+
+    return ok(res, 201, 'Book added successfully', {
+      book: { ...book.toObject(), activeLoansCount: 0, canDelete: true },
+    });
+  } catch (err) {
+    if (err.code === 11000) return fail(res, 409, 'A book with this ISBN already exists');
+    next(err);
+  }
+});
+
+app.get('/api/books', async (req, res, next) => {
+  try {
+    const { search = '', category = '', availableOnly = 'false' } = req.query;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.max(1, Math.min(50, parseInt(req.query.limit, 10) || 5));
+
+    const filter = {};
+    if (search.trim()) {
+      const rx = new RegExp(escapeRegex(search.trim()), 'i');
+      filter.$or = [{ title: rx }, { author: rx }];
+    }
+    if (category && category !== 'All') filter.category = category;
+    if (availableOnly === 'true') filter.availableCopies = { $gt: 0 };
+
+    const totalBooks = await Book.countDocuments(filter);
+    const totalPages = Math.max(1, Math.ceil(totalBooks / limit));
+    const safePage = Math.min(page, totalPages);
+
+    const books = await Book.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((safePage - 1) * limit)
+      .limit(limit)
+      .lean();
+
+    const activeAgg = await Loan.aggregate([
+      { $match: { book: { $in: books.map((b) => b._id) }, status: 'Issued' } },
+      { $group: { _id: '$book', count: { $sum: 1 } } },
+    ]);
+    const countMap = new Map(activeAgg.map((x) => [String(x._id), x.count]));
+
+    return ok(res, 200, 'Books fetched successfully', {
+      books: books.map((b) => {
+        const activeLoansCount = countMap.get(String(b._id)) || 0;
+        return { ...b, activeLoansCount, canDelete: activeLoansCount === 0 };
+      }),
+      pagination: { currentPage: safePage, totalPages, totalBooks, limit },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/books/:id', async (req, res, next) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return fail(res, 400, 'Invalid book ID');
+    const book = await Book.findById(req.params.id).lean();
+    if (!book) return fail(res, 404, 'Book not found');
+
+    const loans = await Loan.find({ book: book._id }).sort({ createdAt: -1 }).lean();
+    const todayUtc = getTodayUtc();
+    const activeLoansCount = loans.filter((l) => l.status === 'Issued').length;
+
+    return ok(res, 200, 'Book details fetched successfully', {
+      book: { ...book, activeLoansCount, canDelete: activeLoansCount === 0 },
+      loans: loans.map((l) => ({ ...l, isOverdue: isLoanOverdue(l, todayUtc) })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/books/:id', async (req, res, next) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return fail(res, 400, 'Invalid book ID');
+    const { title, author, totalCopies } = req.body;
+    if (!title?.trim()) return fail(res, 400, 'Book title is required');
+    if (!author?.trim()) return fail(res, 400, 'Author name is required');
+
+    const copies = Number(totalCopies);
+    if (!Number.isInteger(copies) || copies < 1 || copies > 20) {
+      return fail(res, 400, 'Total copies must be a whole number between 1 and 20');
+    }
+
+    const book = await Book.findById(req.params.id);
+    if (!book) return fail(res, 404, 'Book not found');
+
+    const issuedCount = await Loan.countDocuments({ book: book._id, status: 'Issued' });
+    if (copies < issuedCount) {
+      return fail(res, 400, `Total copies cannot be less than currently issued copies (${issuedCount})`);
+    }
+
+    book.title = title.trim();
+    book.author = author.trim();
+    book.totalCopies = copies;
+    book.availableCopies = copies - issuedCount;
+    await book.save();
+
+    return ok(res, 200, 'Book updated successfully', {
+      book: { ...book.toObject(), activeLoansCount: issuedCount, canDelete: issuedCount === 0 },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/books/:id', async (req, res, next) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return fail(res, 400, 'Invalid book ID');
+    const book = await Book.findById(req.params.id);
+    if (!book) return fail(res, 404, 'Book not found');
+
+    const active = await Loan.countDocuments({ book: book._id, status: 'Issued' });
+    if (active > 0) return fail(res, 409, 'Cannot delete book with active loans');
+
+    await Loan.deleteMany({ book: book._id });
+    await Book.findByIdAndDelete(book._id);
+    return ok(res, 200, 'Book deleted successfully', { deletedId: req.params.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/loans/active', async (req, res, next) => {
+  try {
+    const todayUtc = getTodayUtc();
+    const loans = await Loan.find({ status: 'Issued' })
+      .populate('book', 'bookCode title author category')
+      .sort({ dueDate: 1 })
+      .lean();
+    return ok(res, 200, 'Active loans fetched successfully', {
+      loans: loans.map((l) => ({ ...l, isOverdue: isLoanOverdue(l, todayUtc) })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/loans/issue', async (req, res, next) => {
+  try {
+    const { bookId, memberName, memberId, issueDate } = req.body;
+    if (!bookId || !mongoose.Types.ObjectId.isValid(bookId)) return fail(res, 400, 'Valid book ID is required');
+    if (!memberName?.trim()) return fail(res, 400, 'Member name is required');
+    if (!memberId?.trim()) return fail(res, 400, 'Member ID is required');
+
+    const parsedIssueDate = parseDateOnly(issueDate);
+    if (!parsedIssueDate) return fail(res, 400, 'Valid issue date is required');
+
+    const todayUtc = getTodayUtc();
+    if (parsedIssueDate.getTime() > todayUtc.getTime()) {
+      return fail(res, 400, 'Issue date cannot be in the future');
+    }
+
+    const cleanMemberId = memberId.trim();
+    const book = await Book.findById(bookId);
+    if (!book) return fail(res, 404, 'Book not found');
+
+    const alreadyIssued = await Loan.findOne({
+      book: bookId,
+      memberId: new RegExp(`^${escapeRegex(cleanMemberId)}$`, 'i'),
+      status: 'Issued',
+    });
+    if (alreadyIssued) return fail(res, 409, 'This member already has an unreturned copy of this book');
+
+    const updatedBook = await Book.findOneAndUpdate(
+      { _id: bookId, availableCopies: { $gt: 0 } },
+      { $inc: { availableCopies: -1 } },
+      { new: true }
+    );
+    if (!updatedBook) return fail(res, 409, 'No available copies left for this book');
+
+    let loan;
+    try {
+      loan = await Loan.create({
+        book: bookId,
+        memberName: memberName.trim(),
+        memberId: cleanMemberId,
+        issueDate: parsedIssueDate,
+        dueDate: addDaysUtc(parsedIssueDate, LOAN_DAYS),
+        status: 'Issued',
+      });
+    } catch (e) {
+      await Book.findOneAndUpdate(
+        { _id: bookId, $expr: { $lt: ['$availableCopies', '$totalCopies'] } },
+        { $inc: { availableCopies: 1 } }
+      );
+      if (e.code === 11000) return fail(res, 409, 'This member already has an unreturned copy of this book');
+      throw e;
+    }
+
+    return ok(res, 201, 'Book issued successfully', {
+      loan: { ...loan.toObject(), isOverdue: isLoanOverdue(loan, todayUtc) },
+      book: updatedBook,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/loans/:loanId/return', async (req, res, next) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.loanId)) return fail(res, 400, 'Invalid loan ID');
+    const existing = await Loan.findById(req.params.loanId);
+    if (!existing) return fail(res, 404, 'Loan record not found');
+    if (existing.status === 'Returned') return fail(res, 409, 'This book has already been returned');
+
+    const returnDate = getTodayUtc();
+    const fineAmount = calculateFine(existing.dueDate, returnDate);
+
+    const updatedLoan = await Loan.findOneAndUpdate(
+      { _id: existing._id, status: 'Issued' },
+      { $set: { status: 'Returned', returnDate, fineAmount } },
+      { new: true }
+    );
+    if (!updatedLoan) return fail(res, 409, 'This book has already been returned');
+
+    const updatedBook = await Book.findOneAndUpdate(
+      { _id: updatedLoan.book, $expr: { $lt: ['$availableCopies', '$totalCopies'] } },
+      { $inc: { availableCopies: 1 } },
+      { new: true }
+    );
+
+    return ok(res, 200, 'Book returned successfully', {
+      loan: { ...updatedLoan.toObject(), isOverdue: false },
+      book: updatedBook,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// -------------------- Frontend Single-Page UI --------------------
+const HTML_PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Library Book Lending Manager</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: Segoe UI, Arial, sans-serif; background: #f4f6fb; color: #1e293b; font-size: 14px; line-height: 1.5; }
+    header { background: #0f172a; color: #fff; padding: 12px 20px; position: sticky; top: 0; z-index: 10; }
+    .nav-wrap { max-width: 1180px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .brand { font-size: 18px; font-weight: 700; cursor: pointer; }
+    .nav-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+    .nav-btn { background: transparent; border: none; color: #cbd5e1; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    .nav-btn.active, .nav-btn:hover { background: #2563eb; color: #fff; }
+    main { max-width: 1180px; margin: 20px auto; padding: 0 16px 40px; }
+    .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 18px; }
+    .stat { background: #fff; border: 1px solid #e2e8f0; border-top: 4px solid #2563eb; border-radius: 8px; padding: 14px; }
+    .stat small { color: #64748b; text-transform: uppercase; font-weight: 600; font-size: 11px; }
+    .stat strong { display: block; font-size: 24px; margin-top: 4px; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px; margin-bottom: 16px; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    .filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }
+    input, select { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; }
+    .filters input[type="text"] { flex: 1 1 220px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 680px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #e2e8f0; }
+    th { background: #f8fafc; font-size: 12px; text-transform: uppercase; color: #475569; }
+    .btn { padding: 7px 12px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-secondary { background: #e2e8f0; color: #1e293b; }
+    .btn-success { background: #16a34a; color: #fff; }
+    .btn-danger { background: #dc2626; color: #fff; }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+    .b-code { background: #eff6ff; color: #1d4ed8; font-family: monospace; }
+    .b-issued { background: #fef3c7; color: #92400e; }
+    .b-returned { background: #dcfce7; color: #166534; }
+    .b-overdue { background: #fee2e2; color: #b91c1c; }
+    .zero { color: #dc2626; font-weight: 700; }
+    .avail { color: #16a34a; font-weight: 700; }
+    .alert { padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; font-weight: 600; }
+    .alert-ok { background: #dcfce7; color: #166534; }
+    .alert-err { background: #fee2e2; color: #991b1b; }
+    .form-grid { display: grid; gap: 12px; max-width: 560px; }
+    .fg { display: flex; flex-direction: column; gap: 4px; }
+    .modal-bg { position: fixed; inset: 0; background: rgba(15,23,42,.55); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 30; }
+    .modal { background: #fff; border-radius: 8px; padding: 18px; width: 100%; max-width: 460px; }
+    @media (max-width: 820px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav-wrap">
+      <div class="brand" onclick="go('books')">Library Book Manager</div>
+      <div class="nav-btns">
+        <button class="nav-btn" id="nav-books" onclick="go('books')">Dashboard &amp; Books</button>
+        <button class="nav-btn" id="nav-add" onclick="go('add')">+ Add Book</button>
+        <button class="nav-btn" id="nav-loans" onclick="go('loans')">Active Loans</button>
+      </div>
+    </div>
+  </header>
+  <main id="app"></main>
+  <div id="modalRoot"></div>
+
+  <script>
+    var S = { view: 'books', bookId: null, search: '', category: 'All', availOnly: false, page: 1, msg: '', err: '' };
+
+    function esc(v) {
+      return String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+    function fmtDate(d) {
+      if (!d) return '—';
+      return new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
+    }
+    function todayStr() {
+      var n = new Date();
+      return n.getFullYear() + '-' + String(n.getMonth() + 1).padStart(2, '0') + '-' + String(n.getDate()).padStart(2, '0');
+    }
+    async function api(url, opts) {
+      var res = await fetch(url, Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts || {}));
+      var json = await res.json();
+      if (!res.ok || !json.success) throw new Error(json.message || 'Request failed');
+      return json;
+    }
+    function go(view, id, keepAlert) {
+      S.view = view; S.bookId = id || null;
+      if (!keepAlert) { S.msg = ''; S.err = ''; }
+      render();
+    }
+    function setAlert() {
+      var h = '';
+      if (S.msg) h += '<div class="alert alert-ok">' + esc(S.msg) + '</div>';
+      if (S.err) h += '<div class="alert alert-err">' + esc(S.err) + '</div>';
+      return h;
+    }
+    function statsHtml(st) {
+      return '<div class="stats">' +
+        '<div class="stat"><small>Total Titles</small><strong>' + st.totalTitles + '</strong></div>' +
+        '<div class="stat"><small>Total Copies</small><strong>' + st.totalCopies + '</strong></div>' +
+        '<div class="stat"><small>Issued Copies</small><strong>' + st.issuedCopies + '</strong></div>' +
+        '<div class="stat"><small>Overdue Loans</small><strong>' + st.overdueLoans + '</strong></div>' +
+        '<div class="stat"><small>Fine Collected</small><strong>&#8377;' + st.totalFineCollected + '</strong></div>' +
+      '</div>';
+    }
+
+    async function render() {
+      ['books','add','loans'].forEach(function(k) {
+        var el = document.getElementById('nav-' + k);
+        if (el) el.className = 'nav-btn' + (S.view === k ? ' active' : '');
+      });
+      var app = document.getElementById('app');
+      try {
+        if (S.view === 'books') {
+          var q = '?search=' + encodeURIComponent(S.search) + '&category=' + encodeURIComponent(S.category) + '&availableOnly=' + S.availOnly + '&page=' + S.page + '&limit=5';
+          var res = await Promise.all([api('/api/dashboard/stats'), api('/api/books' + q)]);
+          var st = res[0].data, data = res[1].data;
+          var rows = data.books.length ? data.books.map(function(b) {
+            return '<tr>' +
+              '<td><span class="badge b-code">' + esc(b.bookCode) + '</span></td>' +
+              '<td><a href="#" onclick="go(\\'details\\',\\'' + b._id + '\\');return false;"><strong>' + esc(b.title) + '</strong></a></td>' +
+              '<td>' + esc(b.author) + '</td>' +
+              '<td>' + esc(b.category) + '</td>' +
+              '<td><span class="' + (b.availableCopies === 0 ? 'zero' : 'avail') + '">' + b.availableCopies + '</span></td>' +
+              '<td>' + b.totalCopies + '</td>' +
+              '<td>' +
+                '<button class="btn btn-secondary btn-sm" onclick="go(\\'details\\',\\'' + b._id + '\\')">Details</button> ' +
+                '<button class="btn btn-primary btn-sm" ' + (b.availableCopies === 0 ? 'disabled' : '') + ' onclick="openIssue(\\'' + b._id + '\\',\\'' + esc(b.title) + '\\')">Issue</button> ' +
+                '<button class="btn btn-secondary btn-sm" onclick="openEdit(\\'' + b._id + '\\')">Edit</button> ' +
+                '<button class="btn btn-danger btn-sm" ' + (!b.canDelete ? 'disabled' : '') + ' onclick="delBook(\\'' + b._id + '\\',\\'' + esc(b.title) + '\\')">Delete</button>' +
+              '</td></tr>';
+          }).join('') : '<tr><td colspan="7">No books found.</td></tr>';
+
+          app.innerHTML = statsHtml(st) + setAlert() +
+            '<div class="card">' +
+              '<div class="row-between"><h2>Books Inventory</h2><button class="btn btn-primary" onclick="go(\\'add\\')">+ Add New Book</button></div>' +
+              '<div class="filters">' +
+                '<input type="text" id="srch" placeholder="Search by title or author..." value="' + esc(S.search) + '" oninput="S.search=this.value;S.page=1;render();" />' +
+                '<select onchange="S.category=this.value;S.page=1;render();">' +
+                  ['All','Fiction','Science','History','Technology','Biography','Other'].map(function(c) {
+                    return '<option value="' + c + '"' + (S.category === c ? ' selected' : '') + '>' + (c === 'All' ? 'All Categories' : c) + '</option>';
+                  }).join('') +
+                '</select>' +
+                '<label><input type="checkbox" ' + (S.availOnly ? 'checked' : '') + ' onchange="S.availOnly=this.checked;S.page=1;render();" /> Available only</label>' +
+              '</div>' +
+              '<div class="table-wrap"><table><thead><tr><th>Code</th><th>Title</th><th>Author</th><th>Category</th><th>Available</th><th>Total</th><th>Actions</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+              '<div class="row-between" style="margin-top:12px;">' +
+                '<span>Page ' + data.pagination.currentPage + ' of ' + data.pagination.totalPages + ' (' + data.pagination.totalBooks + ' books)</span>' +
+                '<div>' +
+                  '<button class="btn btn-secondary btn-sm" ' + (data.pagination.currentPage <= 1 ? 'disabled' : '') + ' onclick="S.page--;render();">Previous</button> ' +
+                  '<button class="btn btn-secondary btn-sm" ' + (data.pagination.currentPage >= data.pagination.totalPages ? 'disabled' : '') + ' onclick="S.page++;render();">Next</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>';
+        } else if (S.view === 'add') {
+          app.innerHTML = setAlert() +
+            '<div class="card"><h2>Add New Book</h2><form class="form-grid" onsubmit="submitAdd(event)" style="margin-top:12px;">' +
+              '<div class="fg"><label>Book Title *</label><input id="aTitle" required /></div>' +
+              '<div class="fg"><label>Author Name *</label><input id="aAuthor" required /></div>' +
+              '<div class="fg"><label>ISBN (10 or 13 digits) *</label><input id="aIsbn" required maxlength="13" /></div>' +
+              '<div class="fg"><label>Category *</label><select id="aCat">' +
+                ['Fiction','Science','History','Technology','Biography','Other'].map(function(c) { return '<option>' + c + '</option>'; }).join('') +
+              '</select></div>' +
+              '<div class="fg"><label>Total Copies (1-20) *</label><input id="aCopies" type="number" min="1" max="20" value="1" required /></div>' +
+              '<div><button class="btn btn-primary" type="submit">Add Book</button> <button class="btn btn-secondary" type="button" onclick="go(\\'books\\')">Cancel</button></div>' +
+            '</form></div>';
+        } else if (S.view === 'details') {
+          var d = (await api('/api/books/' + S.bookId)).data;
+          var b = d.book;
+          var lRows = d.loans.length ? d.loans.map(function(l) {
+            return '<tr>' +
+              '<td>' + esc(l.memberName) + '</td><td>' + esc(l.memberId) + '</td>' +
+              '<td>' + fmtDate(l.issueDate) + '</td><td>' + fmtDate(l.dueDate) + '</td><td>' + fmtDate(l.returnDate) + '</td>' +
+              '<td>&#8377;' + l.fineAmount + '</td>' +
+              '<td><span class="badge ' + (l.status === 'Issued' ? 'b-issued' : 'b-returned') + '">' + l.status + '</span> ' + (l.isOverdue ? '<span class="badge b-overdue">Overdue</span>' : '') + '</td>' +
+              '<td>' + (l.status === 'Issued' ? '<button class="btn btn-success btn-sm" onclick="retLoan(\\'' + l._id + '\\')">Return</button>' : 'Completed') + '</td>' +
+            '</tr>';
+          }).join('') : '<tr><td colspan="8">No lending history yet.</td></tr>';
+          app.innerHTML = setAlert() +
+            '<div class="card">' +
+              '<div class="row-between"><h2>' + esc(b.title) + ' <span class="badge b-code">' + esc(b.bookCode) + '</span></h2>' +
+                '<div><button class="btn btn-primary btn-sm" ' + (b.availableCopies === 0 ? 'disabled' : '') + ' onclick="openIssue(\\'' + b._id + '\\',\\'' + esc(b.title) + '\\')">Issue</button> <button class="btn btn-secondary btn-sm" onclick="go(\\'books\\')">Back</button></div>' +
+              '</div>' +
+              '<p><strong>Author:</strong> ' + esc(b.author) + ' | <strong>ISBN:</strong> ' + esc(b.isbn) + ' | <strong>Category:</strong> ' + esc(b.category) + ' | <strong>Available:</strong> <span class="' + (b.availableCopies === 0 ? 'zero' : 'avail') + '">' + b.availableCopies + '</span> / ' + b.totalCopies + '</p>' +
+            '</div>' +
+            '<div class="card"><h3>Lending History</h3><div class="table-wrap" style="margin-top:10px;"><table><thead><tr><th>Member Name</th><th>Member ID</th><th>Issue Date</th><th>Due Date</th><th>Return Date</th><th>Fine</th><th>Status</th><th>Action</th></tr></thead><tbody>' + lRows + '</tbody></table></div></div>';
+        } else if (S.view === 'loans') {
+          var lr = await Promise.all([api('/api/dashboard/stats'), api('/api/loans/active')]);
+          var aRows = lr[1].data.loans.length ? lr[1].data.loans.map(function(l) {
+            return '<tr>' +
+              '<td><span class="badge b-code">' + esc(l.book && l.book.bookCode) + '</span></td>' +
+              '<td>' + esc(l.book && l.book.title) + '</td>' +
+              '<td>' + esc(l.memberName) + '</td><td>' + esc(l.memberId) + '</td>' +
+              '<td>' + fmtDate(l.issueDate) + '</td><td>' + fmtDate(l.dueDate) + '</td>' +
+              '<td><span class="badge b-issued">Issued</span> ' + (l.isOverdue ? '<span class="badge b-overdue">Overdue</span>' : '') + '</td>' +
+              '<td><button class="btn btn-success btn-sm" onclick="retLoan(\\'' + l._id + '\\')">Return</button></td>' +
+            '</tr>';
+          }).join('') : '<tr><td colspan="8">No active loans.</td></tr>';
+          app.innerHTML = statsHtml(lr[0].data) + setAlert() +
+            '<div class="card"><h2>Currently Issued Books</h2><div class="table-wrap" style="margin-top:10px;"><table><thead><tr><th>Code</th><th>Title</th><th>Member</th><th>Member ID</th><th>Issue Date</th><th>Due Date</th><th>Status</th><th>Action</th></tr></thead><tbody>' + aRows + '</tbody></table></div></div>';
+        }
+      } catch (e) {
+        app.innerHTML = '<div class="alert alert-err">' + esc(e.message) + '</div>';
+      }
+    }
+
+    async function submitAdd(e) {
+      e.preventDefault();
+      try {
+        var r = await api('/api/books', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: document.getElementById('aTitle').value,
+            author: document.getElementById('aAuthor').value,
+            isbn: document.getElementById('aIsbn').value,
+            category: document.getElementById('aCat').value,
+            totalCopies: Number(document.getElementById('aCopies').value),
+          }),
+        });
+        S.msg = 'Added ' + r.data.book.title + ' (' + r.data.book.bookCode + ')';
+        S.err = '';
+        go('books', null, true);
+      } catch (err) { S.err = err.message; S.msg = ''; render(); }
+    }
+
+    function closeModal() { document.getElementById('modalRoot').innerHTML = ''; }
+
+    function openIssue(bookId, title) {
+      var t = todayStr();
+      document.getElementById('modalRoot').innerHTML =
+        '<div class="modal-bg"><div class="modal"><h3>Issue: ' + esc(title) + '</h3>' +
+        '<form onsubmit="submitIssue(event,\\'' + bookId + '\\')" class="form-grid" style="margin-top:10px;">' +
+          '<div class="fg"><label>Member Name *</label><input id="mName" required /></div>' +
+          '<div class="fg"><label>Member ID *</label><input id="mId" required /></div>' +
+          '<div class="fg"><label>Issue Date *</label><input id="iDate" type="date" value="' + t + '" max="' + t + '" required /></div>' +
+          '<div><button class="btn btn-primary" type="submit">Confirm Issue</button> <button class="btn btn-secondary" type="button" onclick="closeModal()">Cancel</button></div>' +
+        '</form></div></div>';
+    }
+
+    async function submitIssue(e, bookId) {
+      e.preventDefault();
+      try {
+        await api('/api/loans/issue', {
+          method: 'POST',
+          body: JSON.stringify({
+            bookId: bookId,
+            memberName: document.getElementById('mName').value,
+            memberId: document.getElementById('mId').value,
+            issueDate: document.getElementById('iDate').value,
+          }),
+        });
+        closeModal();
+        S.msg = 'Book issued successfully!'; S.err = '';
+        render();
+      } catch (err) { closeModal(); S.err = err.message; S.msg = ''; render(); }
+    }
+
+    async function openEdit(bookId) {
+      var b = (await api('/api/books/' + bookId)).data.book;
+      document.getElementById('modalRoot').innerHTML =
+        '<div class="modal-bg"><div class="modal"><h3>Edit Book (' + esc(b.bookCode) + ')</h3>' +
+        '<form onsubmit="submitEdit(event,\\'' + bookId + '\\')" class="form-grid" style="margin-top:10px;">' +
+          '<div class="fg"><label>ISBN (Read-only)</label><input value="' + esc(b.isbn) + '" disabled /></div>' +
+          '<div class="fg"><label>Category (Read-only)</label><input value="' + esc(b.category) + '" disabled /></div>' +
+          '<div class="fg"><label>Title *</label><input id="eTitle" value="' + esc(b.title) + '" required /></div>' +
+          '<div class="fg"><label>Author *</label><input id="eAuthor" value="' + esc(b.author) + '" required /></div>' +
+          '<div class="fg"><label>Total Copies (1-20) *</label><input id="eCopies" type="number" min="1" max="20" value="' + b.totalCopies + '" required /></div>' +
+          '<div><button class="btn btn-primary" type="submit">Save</button> <button class="btn btn-secondary" type="button" onclick="closeModal()">Cancel</button></div>' +
+        '</form></div></div>';
+    }
+
+    async function submitEdit(e, bookId) {
+      e.preventDefault();
+      try {
+        await api('/api/books/' + bookId, {
+          method: 'PUT',
+          body: JSON.stringify({
+            title: document.getElementById('eTitle').value,
+            author: document.getElementById('eAuthor').value,
+            totalCopies: Number(document.getElementById('eCopies').value),
+          }),
+        });
+        closeModal();
+        S.msg = 'Book updated successfully!'; S.err = '';
+        render();
+      } catch (err) { closeModal(); S.err = err.message; S.msg = ''; render(); }
+    }
+
+    async function delBook(id, title) {
+      if (!confirm('Delete "' + title + '"?')) return;
+      try {
+        await api('/api/books/' + id, { method: 'DELETE' });
+        S.msg = 'Book deleted successfully!'; S.err = '';
+        render();
+      } catch (err) { S.err = err.message; S.msg = ''; render(); }
+    }
+
+    async function retLoan(loanId) {
+      try {
+        var r = await api('/api/loans/' + loanId + '/return', { method: 'PUT' });
+        S.msg = 'Book returned! Fine: Rs.' + r.data.loan.fineAmount; S.err = '';
+        render();
+      } catch (err) { S.err = err.message; S.msg = ''; render(); }
+    }
+
+    render();
+  </script>
+</body>
+</html>`;
+
+app.get('/', (req, res) => res.type('html').send(HTML_PAGE));
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  fail(res, 500, err.message || 'Internal server error');
+});
+
+mongoose
+  .connect(MONGODB_URI)
+  .then(() => {
+    console.log('MongoDB Connected');
+    app.listen(PORT, () => console.log(`App running at http://localhost:${PORT}`));
+  })
+  .catch((err) => {
+    console.error('MongoDB Connection Error:', err.message);
+    process.exit(1);
+  });
